@@ -6,8 +6,6 @@
 static void semantics(){
   using M = flat_lpm<Key<4>, uint32_t, 8, 2>;
   M m{};
-  m.init_creator();
-  CHECK(m.is_initialized());
   CHECK(m.size() == 0);
   uint32_t out = 999;
   CHECK(m.lookup_copy(key<4>(32, 0), out) == M::Result::absent && out == 999);
@@ -52,7 +50,6 @@ static void semantics(){
 static void flags_and_errors(){
   using M = flat_lpm<Key<1>, uint32_t, 2, 2>;
   M m{};
-  m.init_creator();
   auto a = key<1>(8, 0);
   auto b = key<1>(8, 128);
   auto missing = key<1>(8, 64);
@@ -100,7 +97,6 @@ static void flags_and_errors(){
 static void enumeration(){
   using M = flat_lpm<Key<1>, int, 8, 1>;
   M m{};
-  m.init_creator();
   std::array keys{key<1>(0, 0), key<1>(1, 0), key<1>(1, 128), key<1>(2, 0), key<1>(2, 64)};
   for(size_t i = 0; i < keys.size(); ++i){
     CHECK(m.insert(0, keys[i], static_cast<int>(i)) == M::Result::ok);
@@ -150,7 +146,6 @@ struct __attribute__((packed)) PackedValue{
 static void backend_and_value_types(){
   using M = flat_lpm<ScalarKey, PackedValue, 4, 1>;
   M m{};
-  m.init_creator();
   ScalarKey k{64, 0};
   const unsigned char bytes[]{0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef};
   std::memcpy(reinterpret_cast<unsigned char*>(&k) + 4, bytes, 8);
@@ -164,7 +159,6 @@ static void backend_and_value_types(){
   static_assert(std::is_same_v<decltype(std::as_const(m).lookup(k)), const PackedValue*>);
   using A = flat_lpm<Key<2>, uint32_t[2], 1, 1>;
   A a{};
-  a.init_creator();
   uint32_t value[]{1, 2};
   uint32_t out[2];
   CHECK(a.insert(0, key<2>(15, 0xfffe), value) == A::Result::ok);

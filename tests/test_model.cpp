@@ -63,7 +63,6 @@ template <size_t Bytes>
 static void randomized(unsigned rounds){
   using M = flat_lpm<Key<Bytes>, uint64_t, 31, 4>;
   M m{};
-  m.init_creator();
   std::vector<Record<Bytes>> records;
   std::mt19937_64 random(727 + Bytes);
   for(unsigned step = 0; step < rounds; ++step){
@@ -136,7 +135,6 @@ static void exhaustive(){
     }
   }
   M m{};
-  m.init_creator();
   for(unsigned mask = 0; mask < (1u << keys.size()); ++mask){
     std::vector<Record<1>> records;
     for(size_t i = 0; i < keys.size(); ++i){
@@ -166,7 +164,6 @@ static void exhaustive(){
 static void every_prefix_length(){
   using M = flat_lpm<Key<256>, uint64_t, 2049, 2>;
   auto* m = new M;
-  m->init_creator();
   Key<256> k{};
   for(auto& byte : k.data){
     byte = 0xa5;

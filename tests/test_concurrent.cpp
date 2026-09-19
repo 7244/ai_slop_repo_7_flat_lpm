@@ -23,7 +23,6 @@ template <size_t Bytes>
 static void churn(){
   using M = flat_lpm<Key<Bytes>, Value, 64, 3>;
   M m{};
-  m.init_creator();
   auto make = [](uint32_t address, uint32_t length, uint64_t generation){
     return Value{address, length, generation, ~generation};
   };
@@ -112,7 +111,6 @@ static void churn(){
 static void capacity_race(){
   using M = flat_lpm<Key<4>, uint32_t, 31, 4>;
   M m{};
-  m.init_creator();
   std::barrier start(4);
   std::atomic<unsigned> inserted{0};
   std::thread writers[4];
@@ -142,7 +140,6 @@ static void in_place_atomic(){
   struct Wrapped{ T data; };
   using M = flat_lpm<Key<4>, Wrapped, 1, 1>;
   M m{};
-  m.init_creator();
   auto k = key<4>(0, 0);
   CHECK(m.insert(0, k, {0}) == M::Result::ok);
   auto* v = m.lookup(k);

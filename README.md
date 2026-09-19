@@ -31,6 +31,7 @@ dependency. The tests use Linux shared-memory/process APIs and pthreads.
 ```cpp
 #include <arpa/inet.h>
 #include <flat_lpm.h>
+#include <memory>
 
 struct __attribute__((packed)) IPv4Key{
   uint32_t prefixlen;
@@ -40,14 +41,12 @@ struct __attribute__((packed)) IPv4Key{
 using Routes = flat_lpm<IPv4Key, uint32_t,
   /*Capacity*/ 65536, /*MaxThreads*/ 8, /*BlockDivisor*/ 4>;
 
-// The creator calls this once on fresh, suitably aligned shared storage,
-// before publishing it to participants. There is no hash seed.
-routes->init_creator();
+// The creator constructs the map once on fresh, suitably aligned shared
+// storage, before publishing it to participants. There is no hash seed.
+std::construct_at(routes);
 
-// Attachers use the same template instantiation/build/layout.
-if (!routes->is_initialized()) {
-  // Not ready. Do not initialize an existing live map again.
-}
+// Attachers use the same template instantiation/build/layout. They map the
+// storage and never construct or reinitialize an existing live map.
 
 IPv4Key prefix{24, htonl(0xc0000200)}; // 192.0.2.0/24
 auto r = routes->update(actor, prefix, uint32_t{7}, /*BPF_ANY*/ 0);
@@ -202,7 +201,7 @@ sequence                -> even = stable, odd = publication in progress
 writer_lock             -> one mutation actor at a time
 flwb<Node>              -> embedded nodes and per-actor free-ID caches
 spares[MaxThreads]      -> replacement ID and allocator mapping base
-live_count, magic       -> live prefixes and initialization readiness
+live_count              -> live prefixes
 
 Node = { child[2], prefix/branch flag, aligned key data, value }
 ```
@@ -242,12 +241,13 @@ the previous mapping.
 
 ## Shared-memory lifecycle
 
-The creator initializes once on fresh storage before publishing readiness.
-Attachers do not construct or reinitialize the object. `is_initialized()`
-acquire-loads the readiness marker. The marker is a format/version check, not
-a complete layout fingerprint. All participants must agree on template
-parameters, key/value layout, compiler ABI, allocator revision, and cache-line
-alignment. The backend owns segment lifetime and layout/build validation.
+The creator constructs the map in place exactly once on fresh storage, then
+publishes readiness through its own mechanism. Attachers map the storage and
+never construct or reinitialize the object. The map carries no in-band
+readiness or version marker, so segment lifetime, publication ordering, and
+layout/build validation belong to the backend. All participants must agree on
+template parameters, key/value layout, compiler ABI, allocator revision, and
+cache-line alignment.
 
 Only writers require read/write mappings. Read-only participants may use
 `PROT_READ`. Supported targets have native lock-free 8-, 32-, and 64-bit
@@ -265,10 +265,11 @@ using map_type = flat_lpm<key, value, max_entries, MAX_THREADS>;
 map_type map;
 ```
 
-Arrange creator-only `map.init_creator()` when initializing the enclosing
-shared storage, followed by attach-time readiness/layout validation. This
-replaces the old LPM constructor's create/find lifecycle with the backend's
-shared-storage lifecycle.
+Arrange creator-only construction of the map (or of the enclosing shared
+storage containing it) when initializing the shared storage, followed by
+attach-time readiness/layout validation. This replaces the old LPM
+constructor's create/find lifecycle with the backend's shared-storage
+lifecycle.
 
 ### Lookup wrappers
 

@@ -41,7 +41,6 @@ struct flat_lpm{
   static constexpr size_t data_bytes = sizeof(K::data);
   static constexpr uint32_t max_prefixlen = data_bytes * 8;
   static constexpr uintptr_t max_nodes = 2 * Capacity - 1;
-  static constexpr uint64_t Magic = UINT64_C(0x01464c57424c504d);
 
   enum class Result : uint8_t{
     ok,
@@ -71,7 +70,6 @@ struct flat_lpm{
   }spares[MaxThreads];
   alignas(storage_t) uint64_t sequence;
   uint64_t live_count;
-  uint64_t magic;
   uint32_t root;
   alignas(storage_t) uint32_t writer_lock;
 
@@ -567,8 +565,7 @@ struct flat_lpm{
     }
     return EINVAL;
   }
-  void init_creator() noexcept{
-    new (&flwb) storage_t();
+  flat_lpm() noexcept{
     for(uintptr_t i = 0; i < MaxThreads; ++i){
       spares[i].blocks_base = reinterpret_cast<uintptr_t>(&flwb.blocks);
       spares[i].id = flwb.consume_unsafe(i);
@@ -577,9 +574,5 @@ struct flat_lpm{
     sequence = 0;
     live_count = 0;
     writer_lock = 0;
-    __atomic_store_n(&magic, Magic, __ATOMIC_RELEASE);
-  }
-  bool is_initialized() const noexcept{
-    return __atomic_load_n(&magic, __ATOMIC_ACQUIRE) == Magic;
   }
 };

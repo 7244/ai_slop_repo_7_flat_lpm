@@ -6,7 +6,6 @@ template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void idle_caches(){
   using M = flat_lpm<Key<4>, uint32_t, C, T, D>;
   M m{};
-  m.init_creator();
   for(uintptr_t actor = 0; actor < T; ++actor){
     for(unsigned round = 0; round < 8; ++round){
       // Full-length, distinct prefixes require exactly 2*C-1 nodes.
@@ -35,7 +34,6 @@ template <uintptr_t C, uintptr_t T, uintptr_t D>
 static void concurrent_recycling(){
   using M = flat_lpm<Key<4>, uint32_t, C, T, D>;
   M m{};
-  m.init_creator();
   std::barrier phase(T);
   std::thread writers[T];
   for(uintptr_t actor = 0; actor < T; ++actor){

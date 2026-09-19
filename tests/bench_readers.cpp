@@ -43,7 +43,6 @@ template <size_t Bytes>
 static void measure(unsigned readers, bool occasional_updates, const std::vector<int>& cpus){
   using M = flat_lpm<Key<Bytes>, uint32_t, Entries, 1>;
   auto m = std::make_unique<M>();
-  m->init_creator();
   for(unsigned i = 0; i < Entries; ++i){
     CHECK(m->insert(0, route<Bytes>(i), i) == M::Result::ok);
   }

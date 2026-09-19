@@ -20,9 +20,8 @@ static void remapping(){
   CHECK(ro != MAP_FAILED);
   CHECK(close(fd) == 0);
   CHECK(views[0] != views[1]);
-  CHECK(!ro->is_initialized());
-  views[0]->init_creator();
-  CHECK(ro->is_initialized());
+  new (views[0]) M;
+  CHECK(ro->size() == 0);
   unsigned current = 0;
   auto activate = [&]{
     CHECK(mprotect(views[current], sizeof(M), PROT_NONE) == 0);
@@ -88,7 +87,7 @@ static int child_main(const char* path, unsigned actor, const char* forbidden){
   auto* s = static_cast<Shared*>(mmap(nullptr, sizeof(Shared), prot, MAP_SHARED, fd, 0));
   CHECK(s != MAP_FAILED && reinterpret_cast<uintptr_t>(s) != old_base);
   CHECK(close(fd) == 0);
-  CHECK(s->map.is_initialized());
+  CHECK(s->map.size() == 0);
   std::printf("child=%u mapping=%p\n", actor, static_cast<void*>(s));
   std::fflush(stdout);
   if(actor == Writers){
@@ -166,7 +165,7 @@ int main(int argc, char** argv){
   auto* s = static_cast<Shared*>(mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
   CHECK(s != MAP_FAILED);
   CHECK(close(fd) == 0);
-  s->map.init_creator();
+  new (&s->map) Map;
   s->ready = 0;
   s->go = 0;
   s->done = 0;
