@@ -255,70 +255,6 @@ atomics. Process-death recovery belongs to the backend; lock ownership is not
 recoverable by resetting a lock after a timeout. Keep the mapping alive while
 any participant uses the map or a returned pointer.
 
-## Using it in data_plane_backend
-
-The existing packed `__DPB_DEFINE_LPM_KEY` types already have the required
-layout. The storage type for a descriptor can be:
-
-```cpp
-using map_type = flat_lpm<key, value, max_entries, MAX_THREADS>;
-map_type map;
-```
-
-Arrange creator-only construction of the map (or of the enclosing shared
-storage containing it) when initializing the shared storage, followed by
-attach-time readiness/layout validation. This replaces the old LPM
-constructor's create/find lifecycle with the backend's shared-storage
-lifecycle.
-
-### Lookup wrappers
-
-The backend supplies address data without a prefix length. Construct the
-full-width query the same way its BPF path does, and translate the copied
-result into `err_wrap`:
-
-```cpp
-using desc_t = std::remove_reference_t<decltype(desc)>;
-using map_t = std::remove_reference_t<decltype(desc.map)>;
-typename desc_t::key query;
-static_assert(sizeof(address) == sizeof(query.data));
-query.prefixlen = sizeof(query.data) * 8;
-__builtin_memcpy(&query.data, &address, sizeof(address));
-
-typename desc_t::value out;
-auto r = desc.map.lookup_copy(query, out);
-if (r == map_t::Result::ok) {
-  return data_plane_backend_t::err_wrap<typename desc_t::value>(false, out);
-}
-return data_plane_backend_t::err_wrap<typename desc_t::value>(true);
-```
-
-Use this for both `__dpb_map_lookup` and `__dpb_map_lookup_copy` on LPM maps.
-It preserves the current copied-next-hop return shape.
-
-### Updates, removal, and enumeration
-
-```cpp
-auto updated = desc.map.update(actor, key, value, flag);
-auto removed = desc.map.erase(actor, key);
-desc.map.iterate([&](const auto& key, auto& value) { f(key, value); });
-```
-
-Choose `actor` from a process-wide/shared actor assignment. `GET_SMT_ID()` is
-sufficient only if it is in range and unique among concurrent writers across
-all processes; a control-plane thread also needs a valid assigned ID.
-
-For callers requiring a completed mutation, retry `Result::contention` until
-another result is obtained. Preserve `exists`, `absent`, `full`, and `invalid`
-as distinct outcomes until translating to the backend interface. That interface
-currently accepts nonzero as failure; an errno-style adapter can return
-`-map_t::error_number(r)`, or set `errno` and return `-1` for syscall-style use.
-
-`iterate` adapts directly to `__dpb_map_for_each_lossy`: it already supplies the
-complete descriptor key and a copied value, including 64-bit data. The header
-needs only its own include path and `flwb.h`; the new LPM storage does not need
-`-lrte_lpm`.
-
 ## Verification and benchmarks
 
 The default test compiler is Clang. For GCC, pin upstream's
@@ -357,3 +293,79 @@ are printed. Configurations exceeding the available CPU count are skipped.
 Multi-reader nanoseconds per lookup describe aggregate throughput, not
 single-request latency. Run benchmarks separately from tests and other heavy
 workloads; compare repeated sequential runs on the same machine.
+
+## IPv4 lookup comparison with kernel eBPF
+
+`make -C tests bench-lookup` compares `flat_lpm::lookup()` plus a 4-byte
+value read with `bpf_map_lookup_elem()` **inside a JIT-compiled BPF program**,
+not a userspace map-lookup syscall. Both use IPv4 keys: a host-order 4-byte
+prefix length followed by 4 network-order address bytes, giving an 8-byte key.
+The kernel map is `BPF_MAP_TYPE_LPM_TRIE` with its required `BPF_F_NO_PREALLOC`
+flag; the native map uses its normal embedded storage.
+
+This opt-in target requires libbpf 1.0 or newer, its development headers and
+libraries, `pkg-config`, Clang with a BPF target, and permission to load BPF
+programs. Ordinary tests and the existing reader benchmark are unchanged.
+Build without running, then launch only the benchmark with suitable privileges:
+
+```sh
+make -C tests build/bench_lookup build/bench_lookup.bpf.o
+sudo tests/build/bench_lookup
+# Short comparison/smoke run:
+sudo tests/build/bench_lookup --samples 3 --repeat 256
+```
+
+The `.bpf.o` file defaults to the executable's directory; override it with
+`--bpf-object FILE`. Without BPF loading permissions, use the native-only
+baseline (libbpf is still a build dependency, but no BPF object is needed):
+
+```sh
+make -C tests bench-lookup-flat
+make -C tests bench-lookup-flat BENCH_LOOKUP_ARGS='--samples 3 --repeat 256'
+```
+
+The benchmark has one pinned reader, no writers, 4-byte values, capacities of
+8,192 and 65,536 live prefixes, and 50%/100% occupancy. Each synthetic routing
+group contains nested `/16`, `/24`, `/25`, and `/32` prefixes with distinct,
+nonzero values. A bijective 16-bit mixer distributes the `/16` networks and
+keeps miss networks disjoint. Separate deterministic, shuffled `/32` query
+streams measure:
+
+- **exact-hit:** the stored `/32` routes, with four repetitions per group;
+- **prefix-hit:** different host addresses that match `/25`, not `/32`;
+- **fallback:** equal numbers of `/24` and `/16` matches after diverging from
+  more-specific prefixes;
+- **miss:** networks without any matching prefix. There is no default route.
+
+Both maps receive identical prefix insertion order and query streams. Each
+stream contains as many queries as live prefixes. An independent masked-prefix
+reference verifies every expected result; native and kernel per-query
+preflight checks happen outside timing. Kernel preflight uses userspace
+lookups only for correctness, never for benchmark measurements. These are
+controlled synthetic hierarchies, not a real-world IPv4 routing-table trace.
+
+The measurement protocol follows the companion hash-map benchmark: batches
+of 256 queries, one excluded warmup, and nine samples of 1,048,576 lookups per
+path/case. `--samples N` changes the sample count; `--repeat N` changes the
+number of batches (a positive multiple of 256, at most `INT_MAX`). The cursor
+advances between invocations so every sample covers complete query-stream
+cycles. Native/BPF order and lookup/control order alternate. Checksums, hit
+counts, and cursor positions are verified after every measurement, outside
+timing.
+
+Output includes median ns/op, Mops/s, lookup minimum/maximum, no-lookup control
+medians, native footprint/slot count, CPU ID, kernel/architecture/compiler/libbpf
+versions, and JIT code sizes. The `bpf/flat` ratio uses **raw** medians; greater
+than one means the native map is faster. Controls read the same keys and
+expected values, but are diagnostics, not an exactly subtractable lookup
+latency. Native timing uses elapsed `steady_clock` time; BPF timing uses the
+kernel's average program-invocation duration divided by 256, excluding
+syscall/setup and kernel rescheduling gaps. These are warmed, amortized
+throughput measurements, not single-call latency or concurrent-mutation tests.
+
+Programs and maps are never attached or pinned, and no network traffic is
+sent. Closing the object releases its FDs. No sysctls or resource limits are
+changed; libbpf's automatic memlock-limit adjustment is disabled. Permission
+errors and unavailable/unverifiable JIT execution fail explicitly rather than
+producing comparative results. Run benchmarks sequentially, without other
+heavy workloads, and compare repeated runs on the same machine.
