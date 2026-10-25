@@ -1,7 +1,7 @@
 #pragma once
 
 // Fixed-capacity, shared-memory LPM trie. See README.md for key layout,
-// synchronization, allocator accounting, and returned-pointer contracts.
+// synchronization, node accounting, and returned-pointer contracts.
 #include <bit>
 #include <cerrno>
 #include <cstddef>
@@ -9,7 +9,6 @@
 #include <cstring>
 #include <new>
 #include <type_traits>
-#include <flwb.h>
 
 template<
   typename K,
@@ -29,8 +28,7 @@ struct flat_lpm{
   static_assert(sizeof(K) == 4 + sizeof(K::data), "use a padding-free BPF key layout");
   static_assert(sizeof(K::data) >= 1 && sizeof(K::data) <= 256);
   static_assert(Capacity > 0 && Capacity <= (UINT32_MAX - 1) / 2);
-  static_assert(MaxThreads > 0 && MaxThreads <= UINT32_MAX - (2 * Capacity - 1));
-  static_assert(BlockDivisor > 0 && MaxThreads <= UINTPTR_MAX / BlockDivisor);
+  static_assert(MaxThreads > 0);
   static_assert(__atomic_always_lock_free(1, nullptr));
   static_assert(__atomic_always_lock_free(4, nullptr));
   static_assert(__atomic_always_lock_free(8, nullptr));
@@ -41,6 +39,10 @@ struct flat_lpm{
   static constexpr size_t data_bytes = sizeof(K::data);
   static constexpr uint32_t max_prefixlen = data_bytes * 8;
   static constexpr uintptr_t max_nodes = 2 * Capacity - 1;
+  // One slot beyond max_nodes lets replacement work at full capacity.
+  static constexpr uintptr_t slot_count = max_nodes + 1;
+  static constexpr size_t cache_line = 64;
+  static_assert(slot_count < EMPTY);
 
   enum class Result : uint8_t{
     ok,
@@ -60,18 +62,14 @@ struct flat_lpm{
     Data data;
     V value;
   };
-  using storage_t = flwb_t<Node, MaxThreads, max_nodes + MaxThreads, BlockDivisor>;
-  static_assert(storage_t::data_amount < EMPTY);
 
-  storage_t flwb;
-  struct alignas(storage_t) Spare{
-    uintptr_t blocks_base;
-    uint32_t id;
-  }spares[MaxThreads];
-  alignas(storage_t) uint64_t sequence;
+  Node nodes[slot_count];
+  alignas(cache_line) uint64_t sequence;
   uint64_t live_count;
   uint32_t root;
-  alignas(storage_t) uint32_t writer_lock;
+  alignas(cache_line) uint32_t writer_lock;
+  // Free node indexes, linked through child[0]. Guarded by writer_lock.
+  uint32_t free_head;
 
   static void spin_pause() noexcept{
 #if defined(__i386__) || defined(__x86_64__)
@@ -206,7 +204,7 @@ struct flat_lpm{
       if(!read_valid(s)){
         return false;
       }
-      const Node& n = flwb.datas[id];
+      const Node& n = nodes[id];
       uint32_t p = __atomic_load_n(&n.prefix, __ATOMIC_ACQUIRE);
       uint32_t bits = prefix_of(p);
       Data snapshot;
@@ -237,7 +235,7 @@ struct flat_lpm{
       uint64_t s = read_begin();
       uint32_t id;
       if(find_read(data, length, s, id) && read_valid(s)){
-        return id == EMPTY ? nullptr : &flwb.datas[id].value;
+        return id == EMPTY ? nullptr : &nodes[id].value;
       }
     }
   }
@@ -260,7 +258,7 @@ struct flat_lpm{
         continue;
       }
       V snapshot;
-      load_shared(snapshot, flwb.datas[id].value);
+      load_shared(snapshot, nodes[id].value);
       if(!read_valid(s)){
         continue;
       }
@@ -279,7 +277,7 @@ struct flat_lpm{
   Position find_locked(const Data& data, uint32_t length) noexcept{
     Position p{root, EMPTY, &root, &root, 0};
     while(p.id != EMPTY){
-      Node& n = flwb.datas[p.id];
+      Node& n = nodes[p.id];
       uint32_t bits = prefix_of(n.prefix);
       p.matched = match(n.data, bits, data, length);
       if(p.matched != bits || bits == length){
@@ -292,25 +290,20 @@ struct flat_lpm{
     }
     return p;
   }
-  void bind_writer(uintptr_t actor) noexcept{
-    uintptr_t base = reinterpret_cast<uintptr_t>(&flwb.blocks);
-    uintptr_t old_base = spares[actor].blocks_base;
-    if(base == old_base){
-      return;
-    }
-    auto rebase = [base, old_base](uint32_t*& p){
-      p = reinterpret_cast<uint32_t*>(base + (reinterpret_cast<uintptr_t>(p) - old_base));
-    };
-    auto& td = flwb.thread_data[actor];
-    rebase(td.current_block_ptr);
-    rebase(td.block_index_ptr[0]);
-    rebase(td.block_index_ptr[1]);
-    rebase(td.block_size_ptr);
-    spares[actor].blocks_base = base;
+  uint32_t allocate() noexcept{
+    uint32_t id = free_head;
+    free_head = nodes[id].child[0];
+    return id;
+  }
+  // Only after unlinking publication. Stale readers may load the link; it is
+  // always an in-bounds index or EMPTY, and their sequence is already invalid.
+  void release(uint32_t id) noexcept{
+    __atomic_store_n(&nodes[id].child[0], free_head, __ATOMIC_RELAXED);
+    free_head = id;
   }
   void prepare_node(uint32_t id, uint32_t prefix, const Data& data, const V* value,
                     uint32_t left = EMPTY, uint32_t right = EMPTY) noexcept{
-    Node& n = flwb.datas[id];
+    Node& n = nodes[id];
     __atomic_store_n(&n.prefix, prefix, __ATOMIC_RELEASE);
     store_shared(n.data, data);
     if(value){
@@ -340,8 +333,8 @@ struct flat_lpm{
     LockGuard lock(writer_lock);
     Data data = key_data(key);
     Position p = find_locked(data, length);
-    bool same_prefix = p.id != EMPTY && p.matched == length && prefix_of(flwb.datas[p.id].prefix) == length;
-    bool exists = same_prefix && !(flwb.datas[p.id].prefix & INTERMEDIATE);
+    bool same_prefix = p.id != EMPTY && p.matched == length && prefix_of(nodes[p.id].prefix) == length;
+    bool exists = same_prefix && !(nodes[p.id].prefix & INTERMEDIATE);
     if(exists && flags == 1){
       return Result::exists;
     }
@@ -355,21 +348,20 @@ struct flat_lpm{
 
     uint32_t published;
     if(same_prefix){
-      published = spares[actor].id;
-      const Node& old = flwb.datas[p.id];
+      published = allocate();
+      const Node& old = nodes[p.id];
       prepare_node(published, length, data, &value, old.child[0], old.child[1]);
     }else{
-      bind_writer(actor);
-      uint32_t id = flwb.consume_unsafe(actor);
+      uint32_t id = allocate();
       published = id;
       if(p.id == EMPTY){
         prepare_node(id, length, data, &value);
       }else if(p.matched == length){
-        unsigned side = bit(flwb.datas[p.id].data, length);
+        unsigned side = bit(nodes[p.id].data, length);
         prepare_node(id, length, data, &value, side == 0 ? p.id : EMPTY, side == 1 ? p.id : EMPTY);
       }else{
         prepare_node(id, length, data, &value);
-        published = flwb.consume_unsafe(actor);
+        published = allocate();
         unsigned side = bit(data, p.matched);
         prepare_node(published, p.matched | INTERMEDIATE, data, nullptr,
           side == 0 ? id : p.id, side == 1 ? id : p.id);
@@ -383,7 +375,7 @@ struct flat_lpm{
       }
     }
     if(same_prefix){
-      spares[actor].id = p.id;
+      release(p.id);
     }
     if(inserted){
       *inserted = !exists;
@@ -401,22 +393,19 @@ struct flat_lpm{
     }
     LockGuard lock(writer_lock);
     Position p = find_locked(key_data(key), length);
-    if(p.id == EMPTY || p.matched != length || flwb.datas[p.id].prefix != length){
+    if(p.id == EMPTY || p.matched != length || nodes[p.id].prefix != length){
       return Result::absent;
     }
-    Node& n = flwb.datas[p.id];
+    Node& n = nodes[p.id];
     bool keep = n.child[0] != EMPTY && n.child[1] != EMPTY;
     bool trim_parent = !keep && n.child[0] == EMPTY && n.child[1] == EMPTY &&
-      p.parent != EMPTY && (flwb.datas[p.parent].prefix & INTERMEDIATE);
-    if(!keep){
-      bind_writer(actor);
-    }
+      p.parent != EMPTY && (nodes[p.parent].prefix & INTERMEDIATE);
     {
       WriteGuard write(sequence);
       if(keep){
         __atomic_store_n(&n.prefix, length | INTERMEDIATE, __ATOMIC_RELEASE);
       }else if(trim_parent){
-        const Node& parent = flwb.datas[p.parent];
+        const Node& parent = nodes[p.parent];
         __atomic_store_n(p.parent_slot, parent.child[parent.child[0] == p.id ? 1 : 0], __ATOMIC_RELEASE);
       }else{
         __atomic_store_n(p.slot, n.child[0] != EMPTY ? n.child[0] : n.child[1], __ATOMIC_RELEASE);
@@ -424,9 +413,9 @@ struct flat_lpm{
       __atomic_store_n(&live_count, __atomic_load_n(&live_count, __ATOMIC_RELAXED) - 1, __ATOMIC_RELEASE);
     }
     if(!keep){
-      flwb.produce_unsafe(actor, p.id);
+      release(p.id);
       if(trim_parent){
-        flwb.produce_unsafe(actor, p.parent);
+        release(p.parent);
       }
     }
     return Result::ok;
@@ -437,7 +426,7 @@ struct flat_lpm{
       if(!read_valid(s)){
         return false;
       }
-      const Node& n = flwb.datas[id];
+      const Node& n = nodes[id];
       uint32_t left = __atomic_load_n(&n.child[0], __ATOMIC_ACQUIRE);
       uint32_t right = __atomic_load_n(&n.child[1], __ATOMIC_ACQUIRE);
       if(left == EMPTY && right == EMPTY){
@@ -464,7 +453,7 @@ struct flat_lpm{
         return false;
       }
       stack[depth++] = id;
-      const Node& n = flwb.datas[id];
+      const Node& n = nodes[id];
       uint32_t p = __atomic_load_n(&n.prefix, __ATOMIC_ACQUIRE);
       uint32_t bits = prefix_of(p);
       Data snapshot;
@@ -480,7 +469,7 @@ struct flat_lpm{
           if(!read_valid(s)){
             return false;
           }
-          const Node& parent = flwb.datas[stack[depth - 2]];
+          const Node& parent = nodes[stack[depth - 2]];
           uint32_t left = __atomic_load_n(&parent.child[0], __ATOMIC_ACQUIRE);
           uint32_t right = __atomic_load_n(&parent.child[1], __ATOMIC_ACQUIRE);
           if(left == stack[depth - 1] && right != EMPTY){
@@ -512,7 +501,7 @@ struct flat_lpm{
         }
         continue;
       }
-      const Node& n = flwb.datas[id];
+      const Node& n = nodes[id];
       uint32_t p = __atomic_load_n(&n.prefix, __ATOMIC_ACQUIRE);
       if(p & INTERMEDIATE){
         continue;
@@ -552,7 +541,7 @@ struct flat_lpm{
     return __atomic_load_n(&live_count, __ATOMIC_ACQUIRE);
   }
   static constexpr uintptr_t slot_capacity() noexcept{
-    return storage_t::data_amount;
+    return slot_count;
   }
   static constexpr int error_number(Result r) noexcept{
     switch(r){
@@ -566,10 +555,10 @@ struct flat_lpm{
     return EINVAL;
   }
   flat_lpm() noexcept{
-    for(uintptr_t i = 0; i < MaxThreads; ++i){
-      spares[i].blocks_base = reinterpret_cast<uintptr_t>(&flwb.blocks);
-      spares[i].id = flwb.consume_unsafe(i);
+    for(uintptr_t i = 0; i < slot_count; ++i){
+      nodes[i].child[0] = i + 1 < slot_count ? static_cast<uint32_t>(i + 1) : EMPTY;
     }
+    free_head = 0;
     root = EMPTY;
     sequence = 0;
     live_count = 0;

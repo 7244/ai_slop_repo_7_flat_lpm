@@ -13,7 +13,7 @@ TESTS = test_basic test_model test_capacity test_concurrent test_multiproc
 .PHONY: all test bench bench-lookup bench-lookup-flat clean
 all: $(addprefix $(BUILD)/,$(TESTS))
 
-$(BUILD)/%: %.cpp common.h ../flat_lpm.h ../flwb.h | $(BUILD)
+$(BUILD)/%: %.cpp common.h ../flat_lpm.h | $(BUILD)
 	$(CXX) $(FLAGS) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 $(BUILD):
@@ -29,7 +29,7 @@ test: all
 bench: $(BUILD)/bench_readers
 	$(BUILD)/bench_readers
 
-$(BUILD)/bench_lookup: bench_lookup.cpp bench_lookup_shared.h ../flat_lpm.h ../flwb.h | $(BUILD)
+$(BUILD)/bench_lookup: bench_lookup.cpp bench_lookup_shared.h ../flat_lpm.h | $(BUILD)
 	$(CXX) $(FLAGS) $(CXXFLAGS) $$($(PKG_CONFIG) --cflags libbpf) $< -o $@ $(LDFLAGS) $$($(PKG_CONFIG) --libs libbpf)
 
 $(BUILD)/bench_lookup.bpf.o: bench_lookup.bpf.c bench_lookup_shared.h | $(BUILD)

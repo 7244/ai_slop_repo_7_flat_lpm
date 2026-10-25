@@ -33,7 +33,7 @@ static typename M::Result retry(Fn&& fn){
   }
 }
 
-// Account for every ID, including free blocks and idle actors' two caches.
+// Account for every ID: published nodes plus the free list.
 template <typename M>
 static void validate_storage(const M& m){
   std::vector<bool> seen(M::slot_capacity());
@@ -50,7 +50,7 @@ static void validate_storage(const M& m){
     }
     take(id);
     ++nodes;
-    const auto& n = m.flwb.datas[id];
+    const auto& n = m.nodes[id];
     auto length = M::prefix_of(n.prefix);
     CHECK(length <= M::max_prefixlen);
     if(n.prefix & M::INTERMEDIATE){
@@ -62,7 +62,7 @@ static void validate_storage(const M& m){
       if(n.child[side] == M::EMPTY){
         continue;
       }
-      const auto& child = m.flwb.datas[n.child[side]];
+      const auto& child = m.nodes[n.child[side]];
       CHECK(M::prefix_of(child.prefix) > length);
       for(uint32_t b = 0; b < length; ++b){
         CHECK(((n.data.bytes[b / 8] ^ child.data.bytes[b / 8]) & (128 >> (b % 8))) == 0);
@@ -74,25 +74,8 @@ static void validate_storage(const M& m){
   walk(walk, m.root);
   CHECK(live == m.size());
   CHECK(nodes <= (live ? 2 * live - 1 : 0));
-  for(const auto& spare : m.spares){
-    take(spare.id);
-  }
-  for(const auto& td : m.flwb.thread_data){
-    for(auto p = td.current_block_ptr; p != td.block_size_ptr; ++p){
-      take(*p);
-    }
-    if(td.current_block_ptr != td.block_index_ptr[0]){
-      for(uintptr_t i = 0; i < M::storage_t::data_per_block; ++i){
-        take(td.block_index_ptr[0][i]);
-      }
-    }
-  }
-  for(auto block : m.flwb.ring_full_cold_data.data){
-    if(block != UINT32_MAX){
-      for(auto id : m.flwb.blocks[block]){
-        take(id);
-      }
-    }
+  for(uint32_t id = m.free_head; id != M::EMPTY; id = m.nodes[id].child[0]){
+    take(id);
   }
   for(bool present : seen){
     CHECK(present);

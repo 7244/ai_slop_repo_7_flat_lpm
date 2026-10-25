@@ -10,21 +10,16 @@ of the companion `flat_hash_map` library.
 - Different mapping addresses, read-only readers, and multiple writer processes.
 - Exact live-prefix capacity; replacement continues working at full capacity.
 
-## Dependency and building
+## Building
 
-`flat_lpm.h` includes the unmodified external
-[`flwb.h`](https://github.com/7244/flwb) allocator. The tested revision is
-`2d2663d23bf2ff1c969e11b098470bd469a0f330`, also used by the hash-map library.
-The dependency is ignored by Git; all LPM-specific adaptation is in `flat_lpm.h`.
+`flat_lpm.h` is self-contained. Add this directory to your include path and
+compile with `-std=gnu++23`. The library has no DPDK, libbpf, Boost, or
+external allocator dependency. The tests use Linux shared-memory/process APIs
+and pthreads.
 
 ```sh
-curl -fL https://raw.githubusercontent.com/7244/flwb/2d2663d23bf2ff1c969e11b098470bd469a0f330/flwb.h -o flwb.h
 make -C tests test
 ```
-
-Add this directory and the directory containing `flwb.h` to your include path,
-and compile with `-std=gnu++23`. The library has no DPDK, libbpf, or Boost
-dependency. The tests use Linux shared-memory/process APIs and pthreads.
 
 ## Usage
 
@@ -39,7 +34,7 @@ struct __attribute__((packed)) IPv4Key{
 };
 
 using Routes = flat_lpm<IPv4Key, uint32_t,
-  /*Capacity*/ 65536, /*MaxThreads*/ 8, /*BlockDivisor*/ 4>;
+  /*Capacity*/ 65536, /*MaxThreads*/ 8>;
 
 // The creator constructs the map once on fresh, suitably aligned shared
 // storage, before publishing it to participants. There is no hash seed.
@@ -100,7 +95,7 @@ when mapping at different addresses. Stored keys are immutable while published.
 | `lookup_copy(key, out)` | Validated copy; returns `ok`, `absent`, or `invalid`. |
 | `iterate(callback)` | Weakly consistent enumeration of copied key/value pairs. |
 | `size()` | Number of live prefixes, exact when quiescent. |
-| `slot_capacity()` | Physical node slots, including intermediate nodes, spares, and allocator overhead. |
+| `slot_capacity()` | Physical node slots (`2*Capacity`), including intermediate nodes and the replacement slot. |
 
 Lookup only considers stored prefixes at most as long as the query's
 `prefixlen`. Set the query to `max_prefixlen` for a full-address lookup. A query
@@ -193,15 +188,15 @@ Callbacks can reenter the map or throw. Changes to the copied value do not
 modify the map. References to callback arguments must not escape; copying
 their contents to caller-owned storage is allowed.
 
-## Capacity and allocator accounting
+## Capacity and node accounting
 
 ```text
-root                    -> node ID or UINT32_MAX
+nodes[2*Capacity]       -> embedded node storage
 sequence                -> even = stable, odd = publication in progress
-writer_lock             -> one mutation actor at a time
-flwb<Node>              -> embedded nodes and per-actor free-ID caches
-spares[MaxThreads]      -> replacement ID and allocator mapping base
 live_count              -> live prefixes
+root                    -> node ID or UINT32_MAX
+writer_lock             -> one mutation actor at a time
+free_head               -> free node IDs, linked through child[0]
 
 Node = { child[2], prefix/branch flag, aligned key data, value }
 ```
@@ -211,33 +206,26 @@ every intermediate has two children. Published nodes therefore total at most
 `2*N-1`. Deletion removes unnecessary branch nodes; a two-child real node
 becomes intermediate when its prefix is deleted.
 
-For `C=Capacity` and `T=MaxThreads`, storage requests
-`R = 2*C - 1 + T` slots from `flwb_t<Node,T,R,BlockDivisor>`. `T` IDs are held
-as replacement spares. Upstream chooses block size `B` and supplies
-`D = round_up(R,B) + 2*B*(T-1)` physical slots. ID bounds are checked at compile
-time. Values occupy space in intermediate nodes as well as real nodes.
+For `C=Capacity`, the map embeds `2*C` node slots: the `2*C-1` published-node
+bound plus one slot for replacement. ID bounds are checked at compile time.
+Values occupy space in intermediate nodes as well as real nodes.
 
-- Inserting a distinct prefix adds at most two nodes. With `N < C`, its peak
-  allocation is at most `2*C-1+T` IDs, including the actor spares.
-- Replacing a real node or promoting an intermediate uses the actor's spare,
-  then retains the old node as the new spare. Full-map replacement allocates
-  no additional ID.
-- Deletion recycles up to two nodes with `produce_unsafe` before unlocking.
-- All allocator calls are serialized by the trie writer lock. Other actors
-  can retain at most `2*B*(T-1)` free IDs in idle caches. The physical storage
-  bound leaves enough IDs outside those caches for every permitted allocation;
-  the allocator exchanges whole blocks.
+- Inserting a distinct prefix adds at most two nodes. With `N < C`, at most
+  `2*N-1` nodes are published, so at least three slots are free.
+- Replacing a real node or promoting an intermediate initializes a fresh node,
+  publishes it, then frees the old node. At full capacity at most `2*C-1`
+  nodes are published, leaving the one slot replacement needs.
+- Deletion frees up to two nodes after publication, before unlocking.
 
-The extra upstream free-block descriptors cover producer exchanges. There is
-no independently concurrent allocator exchange in this design. Do not access
-or mutate the embedded allocator outside the map's implementation.
+Free node IDs form a singly linked list through `child[0]`, owned by the
+writer-lock holder. Freeing writes only that link, after the unlinking
+publication; a stale reader that loads it sees an in-bounds ID or `UINT32_MAX`
+and fails sequence validation. The map stores only indexes, so writers and
+readers can use different mapping addresses without rebasing.
 
-Each concurrently active writer actor needs an ID below `MaxThreads`, unique
-across all attached processes. IDs may be handed to a new owner after the
-previous owner has finished, with synchronization between owners. Before
-allocator access through a different mapping, the map rebases that actor's
-four upstream cache pointers using its recorded base. This does not dereference
-the previous mapping.
+Mutations take an actor ID for source compatibility. It must be below
+`MaxThreads` but has no other effect, and `BlockDivisor` is ignored. Any number
+of threads or processes may attempt mutations; the writer lock serializes them.
 
 ## Shared-memory lifecycle
 
@@ -246,8 +234,7 @@ publishes readiness through its own mechanism. Attachers map the storage and
 never construct or reinitialize the object. The map carries no in-band
 readiness or version marker, so segment lifetime, publication ordering, and
 layout/build validation belong to the backend. All participants must agree on
-template parameters, key/value layout, compiler ABI, allocator revision, and
-cache-line alignment.
+template parameters, key/value layout, and compiler ABI.
 
 Only writers require read/write mappings. Read-only participants may use
 `PROT_READ`. Supported targets have native lock-free 8-, 32-, and 64-bit
@@ -257,12 +244,11 @@ any participant uses the map or a returned pointer.
 
 ## Verification and benchmarks
 
-The default test compiler is Clang. For GCC, pin upstream's
-`std::hardware_destructive_interference_size` to the tested 64-byte alignment.
-Use separate build directories for compiler/sanitizer configurations:
+The default test compiler is Clang. Use separate build directories for
+compiler/sanitizer configurations:
 
 ```sh
-make -C tests test CXX=g++ BUILD=build-gcc CXXFLAGS='--param destructive-interference-size=64'
+make -C tests test CXX=g++ BUILD=build-gcc
 make -C tests test BUILD=build-asan CXXFLAGS='-g -fsanitize=address,undefined'
 make -C tests test BUILD=build-tsan CXXFLAGS='-g -fsanitize=thread'
 ```
@@ -274,9 +260,9 @@ Tests cover exhaustive small-prefix sets, randomized differential checks
 against a linear-scan reference, all lengths through `/2048`, packed backend
 keys, suffix identity, default routes, bounded-length queries, postorder and
 reentrant iteration, invalid inputs, capacity/error precedence, full-map
-replacement, allocator ID conservation, idle caches, concurrent capacity
-races, structure churn, copied-value integrity, in-place matching-width atomic
-writes, mapping rebasing with the old view inaccessible, and independently
+replacement, node ID conservation, concurrent capacity races, structure churn,
+copied-value integrity, in-place matching-width atomic writes, different
+mapping addresses with the old view inaccessible, and independently
 executed reader/writer processes.
 
 ```sh

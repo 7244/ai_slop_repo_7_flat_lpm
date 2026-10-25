@@ -3,7 +3,7 @@
 #include <thread>
 
 template <uintptr_t C, uintptr_t T, uintptr_t D>
-static void idle_caches(){
+static void full_cycles(){
   using M = flat_lpm<Key<4>, uint32_t, C, T, D>;
   M m{};
   for(uintptr_t actor = 0; actor < T; ++actor){
@@ -61,12 +61,12 @@ static void concurrent_recycling(){
 }
 
 int main(){
-  idle_caches<1, 1, 4>();
-  idle_caches<1, 8, 4>();
-  idle_caches<4, 2, 1>();
-  idle_caches<17, 4, 4>();
-  idle_caches<65, 8, 1>();
-  idle_caches<257, 4, 8>();
+  full_cycles<1, 1, 4>();
+  full_cycles<1, 8, 4>();
+  full_cycles<4, 2, 1>();
+  full_cycles<17, 4, 4>();
+  full_cycles<65, 8, 1>();
+  full_cycles<257, 4, 8>();
   concurrent_recycling<1, 8, 4>();
   concurrent_recycling<31, 4, 4>();
   concurrent_recycling<65, 8, 1>();

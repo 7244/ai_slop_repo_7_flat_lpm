@@ -202,10 +202,6 @@ int main(int argc, char** argv){
     CHECK(s->map.lookup_copy(key<4>(32, id), value) == Map::Result::ok);
     CHECK(value.key == id && value.generation == 16 && value.inverse == ~uint64_t(16));
   }
-  // Rebind all caches to the parent's mapping before examining free-ID ownership.
-  for(unsigned actor = 0; actor < Writers; ++actor){
-    s->map.bind_writer(actor);
-  }
   validate_storage(s->map);
   CHECK(munmap(s, sizeof(Shared)) == 0);
   CHECK(unlink(path) == 0);
